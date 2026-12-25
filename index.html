@@ -148,12 +148,12 @@
 
   <div id="popupOverlay">
     <div id="popupBox">
-      <h3 id="popTitle" style="margin-top:0;">Choose Item</h3>
+      <h3 id="popTitle" style="margin-top:0;">Choose Existing Item</h3>
       <div id="codeDisplay" class="code-badge"></div>
       <div id="selectSection">
         <input type="text" id="itemSearch" placeholder="Search item..." oninput="filterDropdown()">
         <select id="itemDropdown" size="6" style="height:auto;"></select>
-        <button id="doneBtn" type="button" onclick="saveAndDone()">Done</button>
+        <button id="doneBtn" type="button" onclick="saveAndDone(false)">Fill Barcode &amp; Done</button>
       </div>
       <div id="popMsg" style="font-size:14px; margin:10px 0;"></div>
       <button type="button" class="secondary" onclick="closePopup()">Cancel</button>
@@ -177,7 +177,13 @@
         headers: { "Content-Type": "text/plain;charset=utf-8" },
         body: JSON.stringify(payload)
       });
-      const json = await res.json();
+      const text = await res.text();
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch (e) {
+        throw new Error("Invalid response from Apps Script. Check deployment access is Anyone.");
+      }
       if (!json.ok) throw new Error(json.error || "API error");
       return json.data;
     }
@@ -316,15 +322,52 @@
       } catch (e) { requestCameraAndStart(); }
     }
 
+    function fileToImage(file) {
+      return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+        img.src = url;
+      });
+    }
+
+    async function decodeWithBarcodeDetector(img) {
+      if (!('BarcodeDetector' in window)) return null;
+      try {
+        const detector = new BarcodeDetector({
+          formats: ['qr_code', 'ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'codabar', 'itf']
+        });
+        let results = await detector.detect(img);
+        if (results && results.length && results[0].rawValue) return results[0].rawValue;
+
+        const maxW = 1280;
+        const scale = img.width > maxW ? maxW / img.width : 1;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        ctx.filter = 'contrast(1.4) grayscale(1)';
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        results = await detector.detect(canvas);
+        if (results && results.length && results[0].rawValue) return results[0].rawValue;
+      } catch (e) {}
+      return null;
+    }
+
     async function scanFromFile(input) {
       unlockAudio();
-      if (!input.files || !input.files.length || !html5QrCode) return;
+      if (!input.files || !input.files.length) return;
       const file = input.files[0];
       document.getElementById('status').innerText = "Reading image...";
       try {
-        if (isScanning) { await html5QrCode.stop(); isScanning = false; }
-        const decodedText = await html5QrCode.scanFile(file, true);
+        if (isScanning && html5QrCode) { await html5QrCode.stop(); isScanning = false; }
+        const img = await fileToImage(file);
+        let decodedText = await decodeWithBarcodeDetector(img);
+        if (!decodedText && html5QrCode) decodedText = await html5QrCode.scanFile(file, true);
         input.value = "";
+        if (!decodedText) throw new Error("No code detected");
         onScanSuccess(decodedText);
       } catch (err) {
         input.value = "";
@@ -381,26 +424,37 @@
       doneBtn.disabled = false;
       items.forEach((item, idx) => {
         const opt = document.createElement('option');
-        opt.value = item.rowIndex; opt.text = `${item.name} ($${item.price})`;
+        opt.value = item.rowIndex;
+        const tag = item.barcode ? ` [has code]` : ` [empty]`;
+        opt.text = `${item.name} ($${item.price})${tag}`;
         if ((preselectRowIndex && item.rowIndex === preselectRowIndex) || (!preselectRowIndex && idx === 0)) opt.selected = true;
         dropdown.appendChild(opt);
       });
     }
 
-    async function saveAndDone() {
+    async function saveAndDone(forceOverwrite = false) {
       const rowIndex = Number(document.getElementById('itemDropdown').value);
       if (!rowIndex) return;
       const doneBtn = document.getElementById('doneBtn');
       doneBtn.disabled = true; doneBtn.innerText = "Saving...";
       try {
-        const savedItem = await callApi({ action: "link", rowIndex, barcode: currentScannedCode });
+        const savedItem = await callApi({ action: "link", rowIndex, barcode: currentScannedCode, forceOverwrite });
+        if (savedItem.conflict) {
+          const ok = confirm(
+            `${savedItem.name} already has barcode ${savedItem.existingBarcode}. Overwrite with ${currentScannedCode}?`
+          );
+          doneBtn.disabled = false;
+          doneBtn.innerText = "Fill Barcode & Done";
+          if (ok) await saveAndDone(true);
+          return;
+        }
         playFeedback('save');
         addRecentScan({ name: savedItem.name, code: currentScannedCode, price: savedItem.price, time: formatTime() });
-        doneBtn.disabled = false; doneBtn.innerText = "Done";
+        doneBtn.disabled = false; doneBtn.innerText = "Fill Barcode & Done";
         closePopup();
       } catch (err) {
         alert("Failed: " + err.message);
-        doneBtn.disabled = false; doneBtn.innerText = "Done";
+        doneBtn.disabled = false; doneBtn.innerText = "Fill Barcode & Done";
       }
     }
 
